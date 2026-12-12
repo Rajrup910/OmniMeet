@@ -460,6 +460,9 @@ def test_meeting_records_export():
         assert "transcripts" in data
         assert "actionItems" in data
         assert len(data["transcripts"]) >= 1
+        # The records dialog in app.js reads these exact keys.
+        assert {"code", "title", "createdAt"} <= data["meeting"].keys()
+        assert {"senderName", "sourceLanguage", "originalText", "translatedText"} <= data["transcripts"][0].keys()
 
         # Retrieve markdown export
         md_res = client.get(f"/api/rooms/{m_id}/export-markdown")

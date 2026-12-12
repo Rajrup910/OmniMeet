@@ -1964,7 +1964,8 @@ async function refreshMeetingSummary() {
 
 // Export MoM Document (.md)
 async function exportMinutesOfMeeting() {
-  if (state.isConnected) {
+  // The export is a plain request, so it also works after leaving, when the socket is closed.
+  if (state.meetingId || state.isConnected) {
     try {
       const res = await fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/export-markdown`);
       if (res.ok) {
@@ -3541,8 +3542,8 @@ function renderMeetingRecordsView(data) {
       <div style="margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border-color);">
         <h4 style="margin: 0 0 4px; font-size: 16px; color: var(--text-main);">${escapeHtml(meeting.title || "Meeting Records")}</h4>
         <div style="display: flex; gap: 14px; font-size: 12px; color: var(--text-muted);">
-          <span>Code: <strong>${escapeHtml(meeting.meeting_code || state.roomId)}</strong></span>
-          <span>Created: ${meeting.created_at ? new Date(meeting.created_at).toLocaleString() : "Recent"}</span>
+          <span>Code: <strong>${escapeHtml(meeting.code || state.meetingCode || state.roomId)}</strong></span>
+          <span>Created: ${meeting.createdAt ? new Date(meeting.createdAt).toLocaleString() : "Recent"}</span>
         </div>
       </div>
   `;
@@ -3585,7 +3586,7 @@ function renderMeetingRecordsView(data) {
   } else {
     html += `<div style="max-height: 120px; overflow-y: auto; background: var(--bg-subtle); padding: 8px; border-radius: 6px;">`;
     chat.forEach((m) => {
-      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(m.sender_name || "User")}:</strong> ${escapeHtml(m.message_text)}</div>`;
+      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(m.senderName || "User")}:</strong> ${escapeHtml(m.message)}</div>`;
     });
     html += `</div>`;
   }
@@ -3601,9 +3602,9 @@ function renderMeetingRecordsView(data) {
   } else {
     html += `<div style="max-height: 140px; overflow-y: auto; background: var(--bg-subtle); padding: 8px; border-radius: 6px;">`;
     transcripts.forEach((t) => {
-      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(t.sender_name)} (${escapeHtml((t.source_lang || "en").toUpperCase())}):</strong> ${escapeHtml(t.original_text)}`;
-      if (t.translated_text && t.translated_text !== t.original_text) {
-        html += `<br><span style="color: var(--text-secondary); font-style: italic;">└ Translation: ${escapeHtml(t.translated_text)}</span>`;
+      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(t.senderName || "Speaker")} (${escapeHtml((t.sourceLanguage || "en").toUpperCase())}):</strong> ${escapeHtml(t.originalText)}`;
+      if (t.translatedText && t.translatedText !== t.originalText) {
+        html += `<br><span style="color: var(--text-secondary); font-style: italic;">└ Translation: ${escapeHtml(t.translatedText)}</span>`;
       }
       html += `</div>`;
     });
