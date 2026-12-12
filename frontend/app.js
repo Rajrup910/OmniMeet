@@ -78,6 +78,7 @@ const state = {
   activeSearchQuery: "",
   peerConnections: {},   // { [userId]: RTCPeerConnection }
   iceCandidatesQueue: {},// { [userId]: Array<RTCIceCandidateInit> }
+  peerNegotiation: {},   // { [userId]: { makingOffer, ignoreOffer } }
   remoteMediaStreams: {},// { [userId]: MediaStream }
   livekitRoom: null,     // LiveKit Room instance if SFU is active
   mediaTransportMode: "mesh", // "mesh" | "sfu"
@@ -421,6 +422,7 @@ function switchMainView(view) {
     lobbyStage?.classList.remove("hidden");
     navLobbyBtn?.classList.add("active");
     copilotSidebar?.classList.add("collapsed");
+    updateLobbyPreviewUI();
     startLobbyPreview();
     updateMeetingLinkDisplays();
   } else if (view === "meeting") {
@@ -685,6 +687,8 @@ function handleRoomEvent(data) {
       lang: data.preferredLanguage,
       targetLang: data.targetLanguage
     });
+    // A rejoining participant has a new connection, so drop the one that belonged to the old one.
+    cleanupPeerConnection(data.userId);
     // Avoid a redundant mesh connection while connected through the SFU.
     if (state.mediaTransportMode !== "sfu") initiatePeerConnection(data.userId);
     showToast(`${data.userName || "A participant"} joined the room`);
@@ -740,6 +744,10 @@ function createPeerConnection(peerId) {
   const pc = new RTCPeerConnection(state.rtcConfig);
   state.peerConnections[peerId] = pc;
   state.iceCandidatesQueue[peerId] = [];
+  state.peerNegotiation[peerId] = { makingOffer: false, ignoreOffer: false };
+
+  // Fires whenever a camera, mic or screen track is added after the first offer.
+  pc.onnegotiationneeded = () => sendPeerOffer(peerId);
 
   // Add all active local media tracks to peer connection
   attachLocalTracksToPC(pc);
@@ -757,32 +765,43 @@ function createPeerConnection(peerId) {
   };
 
   // Remote media track received
-  pc.ontrack = (event) => {
-    let remoteStream = state.remoteMediaStreams[peerId];
-    if (!remoteStream) {
-      remoteStream = new MediaStream();
-      state.remoteMediaStreams[peerId] = remoteStream;
-    }
-    event.streams[0].getTracks().forEach((track) => {
-      remoteStream.addTrack(track);
-    });
-
-    const videoEl = document.getElementById(`video-peer-${peerId}`);
-    if (videoEl) {
-      videoEl.srcObject = remoteStream;
-      videoEl.classList.remove("hidden");
-      const fallback = document.getElementById(`avatar-fallback-${peerId}`);
-      if (fallback) fallback.classList.add("hidden");
-    }
-  };
+  pc.ontrack = (event) => addRemoteTrack(peerId, event.track);
 
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
-      cleanupPeerConnection(peerId);
-    }
+    // "disconnected" is often temporary, so only a real failure restarts the route search.
+    if (pc.connectionState === "failed") pc.restartIce();
   };
 
   return pc;
+}
+
+// Audio and video arrive as separate tracks, so collect both into one stream per participant.
+function addRemoteTrack(peerId, track) {
+  const stream = state.remoteMediaStreams[peerId] || (state.remoteMediaStreams[peerId] = new MediaStream());
+  stream.getTracks()
+    .filter((existing) => existing.kind === track.kind && existing !== track)
+    .forEach((existing) => stream.removeTrack(existing));
+  stream.addTrack(track);
+  updatePeerTileMedia(peerId);
+}
+
+function removeRemoteTrack(peerId, track) {
+  state.remoteMediaStreams[peerId]?.removeTrack(track);
+  updatePeerTileMedia(peerId);
+}
+
+// Show video only while the participant is sending some; otherwise show their initials.
+function updatePeerTileMedia(peerId) {
+  const videoEl = document.getElementById(`video-peer-${peerId}`);
+  if (!videoEl) return;
+  const peer = state.peers[peerId];
+  const stream = state.remoteMediaStreams[peerId];
+  if (stream && videoEl.srcObject !== stream) videoEl.srcObject = stream;
+
+  const hasVideo = Boolean(stream?.getVideoTracks().length) && Boolean(peer?.isCameraOn || peer?.isScreenSharing);
+  // A hidden video element keeps playing the participant's audio.
+  videoEl.classList.toggle("hidden", !hasVideo);
+  document.getElementById(`avatar-fallback-${peerId}`)?.classList.toggle("hidden", hasVideo);
 }
 
 function attachLocalTracksToPC(pc) {
@@ -799,16 +818,31 @@ function attachLocalTracksToPC(pc) {
   }
 }
 
-async function initiatePeerConnection(peerId) {
-  // Have exactly one participant create the offer for each pair. Without a
-  // deterministic caller, simultaneous joins/reconnects can cause SDP glare.
-  if (String(state.userId).localeCompare(String(peerId)) > 0) return;
+async function initiatePeerConnection(peerId, force = false) {
+  // Normally one participant of each pair makes the first offer, which avoids needless collisions.
+  if (!force && isPolitePeer(peerId)) return;
+  if (state.peerConnections[peerId]) return;
+  createPeerConnection(peerId);
+  await sendPeerOffer(peerId);
+}
+
+// When both sides offer at once, the polite side drops its own offer and answers the other one.
+function isPolitePeer(peerId) {
+  return String(state.userId).localeCompare(String(peerId)) > 0;
+}
+
+async function sendPeerOffer(peerId) {
+  const pc = state.peerConnections[peerId];
+  const negotiation = state.peerNegotiation[peerId];
+  if (!pc || !negotiation || negotiation.makingOffer || pc.signalingState !== "stable") return;
+
   try {
-    const pc = createPeerConnection(peerId);
+    negotiation.makingOffer = true;
     const offer = await pc.createOffer({
       offerToReceiveAudio: true,
       offerToReceiveVideo: true
     });
+    if (pc.signalingState !== "stable") return;
     await pc.setLocalDescription(offer);
 
     if (state.ws && state.isConnected) {
@@ -821,6 +855,8 @@ async function initiatePeerConnection(peerId) {
     }
   } catch (err) {
     console.warn(`[WebRTC] Failed to create offer to ${peerId}:`, err);
+  } finally {
+    negotiation.makingOffer = false;
   }
 }
 
@@ -830,15 +866,14 @@ async function handleWebRTCOffer(data) {
 
   try {
     const pc = createPeerConnection(senderId);
-    await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+    const negotiation = state.peerNegotiation[senderId];
+    const collision = negotiation.makingOffer || pc.signalingState !== "stable";
+    negotiation.ignoreOffer = collision && !isPolitePeer(senderId);
+    if (negotiation.ignoreOffer) return;
 
-    // Process any queued ICE candidates
-    if (state.iceCandidatesQueue[senderId]) {
-      for (const cand of state.iceCandidatesQueue[senderId]) {
-        await pc.addIceCandidate(new RTCIceCandidate(cand));
-      }
-      state.iceCandidatesQueue[senderId] = [];
-    }
+    // If this side also had an offer out, setting the remote one rolls it back.
+    await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+    await flushIceCandidates(senderId);
 
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
@@ -856,6 +891,15 @@ async function handleWebRTCOffer(data) {
   }
 }
 
+async function flushIceCandidates(peerId) {
+  const pc = state.peerConnections[peerId];
+  const queued = state.iceCandidatesQueue[peerId] || [];
+  state.iceCandidatesQueue[peerId] = [];
+  for (const candidate of queued) {
+    await pc.addIceCandidate(new RTCIceCandidate(candidate));
+  }
+}
+
 async function handleWebRTCAnswer(data) {
   const senderId = data.senderId;
   const pc = state.peerConnections[senderId];
@@ -863,14 +907,7 @@ async function handleWebRTCAnswer(data) {
 
   try {
     await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
-
-    // Process queued candidates
-    if (state.iceCandidatesQueue[senderId]) {
-      for (const cand of state.iceCandidatesQueue[senderId]) {
-        await pc.addIceCandidate(new RTCIceCandidate(cand));
-      }
-      state.iceCandidatesQueue[senderId] = [];
-    }
+    await flushIceCandidates(senderId);
   } catch (err) {
     console.warn(`[WebRTC] Failed to handle answer from ${senderId}:`, err);
   }
@@ -885,7 +922,8 @@ async function handleWebRTCIceCandidate(data) {
     try {
       await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
     } catch (err) {
-      console.warn(`[WebRTC] Error adding ICE candidate:`, err);
+      // Candidates belonging to an offer we ignored are expected to fail.
+      if (!state.peerNegotiation[senderId]?.ignoreOffer) console.warn(`[WebRTC] Error adding ICE candidate:`, err);
     }
   } else {
     if (!state.iceCandidatesQueue[senderId]) state.iceCandidatesQueue[senderId] = [];
@@ -901,6 +939,8 @@ function handlePeerStateUpdate(data) {
   if ("isCameraOn" in data) state.peers[senderId].isCameraOn = data.isCameraOn;
   if ("isScreenSharing" in data) state.peers[senderId].isScreenSharing = data.isScreenSharing;
   if ("isHandRaised" in data) state.peers[senderId].isHandRaised = data.isHandRaised;
+
+  updatePeerTileMedia(senderId);
 
   // Update DOM tile icons
   const tile = document.getElementById(`peer-tile-${senderId}`);
@@ -951,6 +991,7 @@ function cleanupPeerConnection(peerId) {
   }
   delete state.remoteMediaStreams[peerId];
   delete state.iceCandidatesQueue[peerId];
+  delete state.peerNegotiation[peerId];
 }
 
 function cleanupAllPeerConnections() {
@@ -1040,14 +1081,7 @@ function renderRemotePeers() {
     remotePeersContainer.appendChild(tile);
 
     // If stream already exists, attach to new video element
-    if (state.remoteMediaStreams[id]) {
-      const v = tile.querySelector(`#video-peer-${id}`);
-      if (v) {
-        v.srcObject = state.remoteMediaStreams[id];
-        v.classList.remove("hidden");
-        tile.querySelector(`#avatar-fallback-${id}`)?.classList.add("hidden");
-      }
-    }
+    updatePeerTileMedia(id);
   });
 }
 
@@ -1133,15 +1167,7 @@ async function startAudioCapture() {
 
     // Add audio track to active WebRTC peer connections
     const audioTrack = stream.getAudioTracks()[0];
-    Object.values(state.peerConnections).forEach((pc) => {
-      const senders = pc.getSenders();
-      const audioSender = senders.find((s) => s.track && s.track.kind === "audio");
-      if (audioSender) {
-        audioSender.replaceTrack(audioTrack);
-      } else {
-        pc.addTrack(audioTrack, stream);
-      }
-    });
+    Object.values(state.peerConnections).forEach((pc) => setOutgoingTrack(pc, audioTrack.kind, audioTrack));
 
     // 16kHz PCM streaming for server VAD/ASR
     if (!state.audioContext || state.audioContext.state === "closed") {
@@ -1190,64 +1216,63 @@ function stopAudioCapture() {
   }
 }
 
+// Screen share wins over the camera, so toggling one never replaces the other by accident.
+function getOutgoingVideoTrack() {
+  if (state.isScreenSharing && state.screenStream) return state.screenStream.getVideoTracks()[0] || null;
+  if (state.isCameraOn && state.cameraStream) return state.cameraStream.getVideoTracks()[0] || null;
+  return null;
+}
+
+// Sends a track on the connection's existing channel for that kind, or stops sending when track is null.
+function setOutgoingTrack(pc, kind, track) {
+  const transceiver = pc.getTransceivers().find((t) => t.receiver.track.kind === kind && t.direction !== "stopped");
+  if (!transceiver) {
+    if (track) pc.addTrack(track);
+    return;
+  }
+  transceiver.sender.replaceTrack(track).catch((err) => console.warn(`[WebRTC] Could not switch ${kind} track:`, err));
+  // Changing the direction triggers the new offer that tells the other side to expect media.
+  if (track && transceiver.direction !== "sendrecv") transceiver.direction = "sendrecv";
+}
+
+async function syncOutgoingVideo() {
+  const track = getOutgoingVideoTrack();
+  updateLocalTile();
+  Object.values(state.peerConnections).forEach((pc) => setOutgoingTrack(pc, "video", track));
+  await syncLiveKitLocalTrack("video", track);
+}
+
+function updateLocalTile() {
+  const track = getOutgoingVideoTrack();
+  if (localVideo) {
+    localVideo.srcObject = track ? (state.isScreenSharing ? state.screenStream : state.cameraStream) : null;
+    localVideo.classList.toggle("hidden", !track);
+  }
+  if (avatarFallbackLocal) {
+    avatarFallbackLocal.textContent = state.userInitials;
+    avatarFallbackLocal.classList.toggle("hidden", Boolean(track));
+  }
+  toggleCameraBtn?.classList.toggle("active-blue", state.isCameraOn);
+  toggleScreenBtn?.classList.toggle("active-blue", state.isScreenSharing);
+}
+
 async function toggleCamera() {
   if (state.isCameraOn) {
-    // Turn camera off
     state.isCameraOn = false;
-    await syncLiveKitLocalTrack("video", null);
-    if (state.cameraStream) {
-      state.cameraStream.getVideoTracks().forEach((t) => t.stop());
-      state.cameraStream = null;
-    }
-    if (localVideo) {
-      localVideo.srcObject = null;
-      localVideo.classList.add("hidden");
-    }
-    
-    if (avatarFallbackLocal) {
-      avatarFallbackLocal.textContent = state.userInitials;
-      avatarFallbackLocal.classList.remove("hidden");
-    }
-    toggleCameraBtn?.classList.remove("active-blue");
-
-    // Replace video track in peer connections with null
-    Object.values(state.peerConnections).forEach((pc) => {
-      const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-      if (videoSender) videoSender.replaceTrack(null);
-    });
-
+    state.cameraStream?.getVideoTracks().forEach((t) => t.stop());
+    state.cameraStream = null;
+    await syncOutgoingVideo();
     showToast("Camera disabled");
   } else {
-    // Turn camera on
     try {
       const videoConstraints = {
         video: cameraSelect && cameraSelect.value !== "default"
           ? { deviceId: { exact: cameraSelect.value } }
           : { width: { ideal: 1280 }, height: { ideal: 720 } }
       };
-      const stream = await navigator.mediaDevices.getUserMedia(videoConstraints);
-      state.cameraStream = stream;
+      state.cameraStream = await navigator.mediaDevices.getUserMedia(videoConstraints);
       state.isCameraOn = true;
-
-      if (localVideo) {
-        localVideo.srcObject = stream;
-        localVideo.classList.remove("hidden");
-      }
-      
-      if (avatarFallbackLocal) avatarFallbackLocal.classList.add("hidden");
-      toggleCameraBtn?.classList.add("active-blue");
-
-      const videoTrack = stream.getVideoTracks()[0];
-      await syncLiveKitLocalTrack("video", videoTrack);
-      Object.values(state.peerConnections).forEach((pc) => {
-        const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-        if (videoSender) {
-          videoSender.replaceTrack(videoTrack);
-        } else {
-          pc.addTrack(videoTrack, stream);
-        }
-      });
-
+      await syncOutgoingVideo();
       showToast("Camera enabled");
     } catch (err) {
       console.warn("[Media] Camera access error:", err);
@@ -1260,81 +1285,36 @@ async function toggleCamera() {
 
 async function toggleScreenShare() {
   if (state.isScreenSharing) {
-    stopScreenSharing();
+    await stopScreenSharing();
     showToast("Screen sharing stopped");
-  } else {
-    try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-      state.screenStream = stream;
-      state.isScreenSharing = true;
-      toggleScreenBtn?.classList.add("active-blue");
-
-      if (localVideo) {
-        localVideo.srcObject = stream;
-        localVideo.classList.remove("hidden");
-      }
-      
-      if (avatarFallbackLocal) avatarFallbackLocal.classList.add("hidden");
-
-      const screenTrack = stream.getVideoTracks()[0];
-      await syncLiveKitLocalTrack("video", screenTrack);
-
-      // Replace track on all active peer connections
-      Object.values(state.peerConnections).forEach((pc) => {
-        const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-        if (videoSender) {
-          videoSender.replaceTrack(screenTrack);
-        } else {
-          pc.addTrack(screenTrack, stream);
-        }
-      });
-
-      // Browser native "Stop Sharing" button listener
-      screenTrack.onended = () => {
-        if (state.isScreenSharing) stopScreenSharing();
-      };
-
-      showToast("Sharing your screen 🖥️");
-    } catch (err) {
-      console.warn("[Media] Screen sharing cancelled / error:", err);
-    }
+    return;
   }
 
-  broadcastLocalPeerState();
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+    state.screenStream = stream;
+    state.isScreenSharing = true;
+
+    // Browser native "Stop Sharing" button listener
+    stream.getVideoTracks()[0].onended = () => {
+      if (state.isScreenSharing) stopScreenSharing();
+    };
+
+    await syncOutgoingVideo();
+    broadcastLocalPeerState();
+    showToast("Sharing your screen 🖥️");
+  } catch (err) {
+    console.warn("[Media] Screen sharing cancelled / error:", err);
+  }
 }
 
-function stopScreenSharing() {
-  if (state.screenStream) {
-    state.screenStream.getTracks().forEach((t) => t.stop());
-    state.screenStream = null;
-  }
+async function stopScreenSharing() {
+  state.screenStream?.getTracks().forEach((t) => t.stop());
+  state.screenStream = null;
   state.isScreenSharing = false;
-  toggleScreenBtn?.classList.remove("active-blue");
-
-  // Restore camera track if camera was enabled
-  if (state.isCameraOn && state.cameraStream) {
-    const camTrack = state.cameraStream.getVideoTracks()[0];
-    syncLiveKitLocalTrack("video", camTrack);
-    if (localVideo) localVideo.srcObject = state.cameraStream;
-    Object.values(state.peerConnections).forEach((pc) => {
-      const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-      if (sender) sender.replaceTrack(camTrack);
-    });
-  } else {
-    syncLiveKitLocalTrack("video", null);
-    if (localVideo) {
-      localVideo.srcObject = null;
-      localVideo.classList.add("hidden");
-    }
-    if (avatarFallbackLocal) {
-      avatarFallbackLocal.textContent = state.userInitials;
-      avatarFallbackLocal.classList.remove("hidden");
-    }
-    Object.values(state.peerConnections).forEach((pc) => {
-      const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
-      if (sender) sender.replaceTrack(null);
-    });
-  }
+  // Falls back to the camera if it is still on.
+  await syncOutgoingVideo();
+  broadcastLocalPeerState();
 }
 
 async function syncLiveKitLocalTrack(kind, track) {
@@ -2973,9 +2953,20 @@ function stopLobbyPreview() {
   bars?.forEach((b) => b.classList.remove("act"));
 }
 
+function updateLobbyPreviewUI() {
+  const showCamera = state.isCameraOn && Boolean(state.cameraStream);
+  if (lobbyPreviewVideo) {
+    lobbyPreviewVideo.srcObject = showCamera ? state.cameraStream : null;
+    lobbyPreviewVideo.classList.toggle("hidden", !showCamera);
+  }
+  lobbyAvatarFallback?.classList.toggle("hidden", showCamera);
+  lobbyToggleCamBtn?.classList.toggle("active", showCamera);
+  lobbyToggleMicBtn?.classList.toggle("active", !state.isMuted);
+}
+
 function toggleLobbyMic() {
   state.isMuted = !state.isMuted;
-  lobbyToggleMicBtn?.classList.toggle("active", !state.isMuted);
+  updateLobbyPreviewUI();
   if (toggleMicBtn) {
     toggleMicBtn.classList.toggle("muted-state", state.isMuted);
   }
@@ -3013,16 +3004,8 @@ async function switchCameraDevice(deviceId) {
     }
     state.cameraStream = stream;
     state.isCameraOn = true;
-    if (lobbyPreviewVideo) {
-      lobbyPreviewVideo.srcObject = stream;
-      lobbyPreviewVideo.classList.remove("hidden");
-    }
-    if (lobbyAvatarFallback) lobbyAvatarFallback.classList.add("hidden");
-    if (localVideo) {
-      localVideo.srcObject = stream;
-      localVideo.classList.remove("hidden");
-    }
-    if (avatarFallbackLocal) avatarFallbackLocal.classList.add("hidden");
+    updateLobbyPreviewUI();
+    await syncOutgoingVideo();
     showToast("Camera switched");
   } catch (err) {
     showToast("Could not switch camera");
@@ -3054,11 +3037,7 @@ async function handleJoinMeeting(startWithScreen = false) {
       await startAudioCapture();
     }
 
-    if (state.cameraStream?.active && localVideo) {
-      localVideo.srcObject = state.cameraStream;
-      localVideo.classList.remove("hidden");
-      avatarFallbackLocal?.classList.add("hidden");
-    }
+    updateLocalTile();
 
     state.meetingSeconds = 0;
     updateMeetingClock();
@@ -3114,7 +3093,6 @@ function handleLeaveCall() {
 
   try { state.speechRecognition?.stop(); } catch (err) {}
   state.isRecognizing = false;
-  state.isMuted = true;
   stopAudioCapture();
 
   [state.cameraStream, state.screenStream].forEach((stream) => {
@@ -3126,6 +3104,7 @@ function handleLeaveCall() {
   state.isScreenSharing = false;
 
   cleanupAllPeerConnections();
+  state.remoteMediaStreams = {};
   try { state.livekitRoom?.disconnect(); } catch (err) {}
   state.livekitRoom = null;
 
@@ -3141,11 +3120,7 @@ function handleLeaveCall() {
   state.peers = {};
   renderRemotePeers();
   updateParticipantCount();
-  if (localVideo) {
-    localVideo.srcObject = null;
-    localVideo.classList.add("hidden");
-  }
-  if (avatarFallbackLocal) avatarFallbackLocal.classList.remove("hidden");
+  updateLocalTile();
   switchMainView("post-meeting");
   if (postMeetingSubtitle) postMeetingSubtitle.textContent = `You left meeting ${state.meetingCode || state.roomId}. Your meeting records are available below.`;
 }
@@ -3160,27 +3135,17 @@ function updateSpeechTestUserLabel() {
 async function toggleLobbyCamera() {
   if (state.isCameraOn) {
     state.isCameraOn = false;
-    if (lobbyPreviewVideo) {
-      lobbyPreviewVideo.srcObject = null;
-      lobbyPreviewVideo.classList.add("hidden");
-    }
-    if (lobbyPreviewImg) lobbyPreviewImg.classList.remove("hidden");
-    lobbyToggleCamBtn?.classList.remove("active");
+    state.cameraStream?.getVideoTracks().forEach((t) => t.stop());
+    state.cameraStream = null;
   } else {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-      state.cameraStream = stream;
+      state.cameraStream = await navigator.mediaDevices.getUserMedia({ video: true });
       state.isCameraOn = true;
-      if (lobbyPreviewVideo) {
-        lobbyPreviewVideo.srcObject = stream;
-        lobbyPreviewVideo.classList.remove("hidden");
-      }
-      if (lobbyPreviewImg) lobbyPreviewImg.classList.add("hidden");
-      lobbyToggleCamBtn?.classList.add("active");
     } catch (err) {
       showToast(describeMediaError(err, "camera"));
     }
   }
+  updateLobbyPreviewUI();
 }
 
 function playTestChime() {
@@ -3457,29 +3422,20 @@ async function handleMediaTransportConfig(mediaConfig) {
 
       room.on(LivekitClient.RoomEvent.TrackSubscribed, (track, publication, participant) => {
         if (track.kind === "video" || track.kind === "audio") {
-          const remoteStream = track.mediaStream || new MediaStream([track.mediaStreamTrack]);
-          const peerId = participant.identity;
-          state.remoteMediaStreams[peerId] = remoteStream;
-
-          const videoEl = document.getElementById(`video-peer-${peerId}`);
-          if (videoEl) {
-            videoEl.srcObject = remoteStream;
-            videoEl.classList.remove("hidden");
-            const fallback = document.getElementById(`avatar-fallback-${peerId}`);
-            if (fallback) fallback.classList.add("hidden");
-          }
+          addRemoteTrack(participant.identity, track.mediaStreamTrack);
         }
+      });
+      room.on(LivekitClient.RoomEvent.TrackUnsubscribed, (track, publication, participant) => {
+        removeRemoteTrack(participant.identity, track.mediaStreamTrack);
       });
 
       await room.connect(livekitUrl, mediaConfig.token);
       state.livekitConnected = true;
       console.log("[Media] Connected to LiveKit SFU room successfully");
 
-      // Publish local camera track if active
-      if (state.cameraStream && state.isCameraOn) {
-        const videoTrack = state.cameraStream.getVideoTracks()[0];
-        if (videoTrack) await syncLiveKitLocalTrack("video", videoTrack);
-      }
+      // Publish the camera or shared screen if active
+      const videoTrack = getOutgoingVideoTrack();
+      if (videoTrack) await syncLiveKitLocalTrack("video", videoTrack);
       // Publish mic if active
       if (state.mediaStream && !state.isMuted) {
         const audioTrack = state.mediaStream.getAudioTracks()[0];
@@ -3492,6 +3448,11 @@ async function handleMediaTransportConfig(mediaConfig) {
       state.livekitPublishedTracks = {};
       if (modePill) modePill.textContent = "P2P MESH";
       if (dMode) dMode.textContent = "WebRTC P2P Mesh (STUN/TURN)";
+      // Participants who arrived while LiveKit was still being tried have no connection yet.
+      // Offer to all of them, because the usual caller may be on LiveKit and never offer.
+      Object.keys(state.peers)
+        .filter((id) => !state.peers[id].isDemo)
+        .forEach((id) => initiatePeerConnection(id, true));
     }
   } else {
     state.mediaTransportMode = "mesh";
