@@ -640,6 +640,174 @@ async def export_markdown(room_id: str):
 # WebSocket Gateway
 # ==============================================================================
 
+async def handle_room_message(
+    websocket: WebSocket,
+    room_id: str,
+    user_id: str,
+    user_name: str,
+    language: str,
+    target_language: str,
+    data: dict
+):
+    """Processes one parsed client event. Raising here skips the event, not the connection."""
+    msg_type = data.get("type")
+
+    # 1. Real-time 16kHz PCM audio chunk ingestion
+    if msg_type == "audio_chunk":
+        audio_b64 = data.get("audioData")
+        if audio_b64 and ai_pipeline:
+            try:
+                raw_pcm = base64.b64decode(audio_b64)
+                result = ai_pipeline.process_pcm_chunk(raw_pcm, user_id)
+                if result:
+                    sub_event = {
+                        "type": "subtitle_stream",
+                        "id": f"sub_{int(time.time() * 1000)}",
+                        "roomId": room_id,
+                        "senderId": user_id,
+                        "senderName": user_name,
+                        "sourceLanguage": result["sourceLanguage"],
+                        "originalText": result["text"],
+                        "isFinal": True,
+                        "timestamp": int(time.time() * 1000)
+                    }
+                    await manager.dispatch_subtitle_to_room(room_id, sub_event)
+            except Exception as e:
+                print(f"[!] PCM processing error: {e}")
+
+    # 2. Text Speech Utterance Dispatch
+    elif msg_type == "speech_utterance":
+        raw_speech = data.get("text", "").strip()
+        if raw_speech:
+            source_l = data.get("sourceLanguage", language)
+            sub_event = {
+                "type": "subtitle_stream",
+                "id": data.get("id") or f"sub_{int(time.time() * 1000)}",
+                "roomId": room_id,
+                "senderId": user_id,
+                "senderName": user_name,
+                "sourceLanguage": source_l,
+                "originalText": raw_speech,
+                "isFinal": True,
+                "timestamp": data.get("timestamp") or int(time.time() * 1000)
+            }
+            await manager.dispatch_subtitle_to_room(room_id, sub_event)
+
+            # Autonomous action item extraction
+            extracted_action = copilot.extract_action_items_from_text(raw_speech, user_name, room_id)
+            if extracted_action:
+                manager.add_action_item(room_id, extracted_action)
+                await manager.broadcast(room_id, extracted_action)
+
+    # 3. WebRTC Signaling Relays (Mesh Fallback / STUN-TURN)
+    elif msg_type in ["webrtc_offer", "webrtc_answer", "webrtc_ice_candidate"]:
+        target_id = data.get("targetUserId")
+        data["senderId"] = user_id
+        data["roomId"] = room_id
+        if target_id:
+            await manager.send_to_user(room_id, target_id, data)
+
+    # 4. Peer State Updates (mute, camera, screen sharing, hand raise)
+    elif msg_type == "peer_state_update":
+        if room_id in manager.rooms and user_id in manager.rooms[room_id]:
+            conn = manager.rooms[room_id][user_id]
+            if "isMuted" in data:
+                conn.is_muted = bool(data["isMuted"])
+            if "isCameraOn" in data:
+                conn.is_camera_on = bool(data["isCameraOn"])
+            if "isScreenSharing" in data:
+                conn.is_screen_sharing = bool(data["isScreenSharing"])
+            if "isHandRaised" in data:
+                conn.is_hand_raised = bool(data["isHandRaised"])
+        data["senderId"] = user_id
+        data["roomId"] = room_id
+        await manager.broadcast(room_id, data, exclude_user_id=user_id)
+
+    # 5. Language setting update
+    elif msg_type == "language_update":
+        if room_id in manager.rooms and user_id in manager.rooms[room_id]:
+            conn = manager.rooms[room_id][user_id]
+            if "preferredLanguage" in data:
+                conn.language = data["preferredLanguage"]
+            if "targetLanguage" in data:
+                conn.target_language = data["targetLanguage"]
+        await manager.broadcast(room_id, {
+            "type": "room_event",
+            "event": "language_switched",
+            "userId": user_id,
+            "preferredLanguage": data.get("preferredLanguage", language),
+            "targetLanguage": data.get("targetLanguage", target_language),
+            "participants": manager.get_participants(room_id),
+            "timestamp": int(time.time() * 1000)
+        })
+
+    # 6. Action Items Sync
+    elif msg_type == "action_item":
+        data["roomId"] = room_id
+        if "completed" not in data:
+            data["completed"] = False
+        manager.add_action_item(room_id, data)
+        await manager.broadcast(room_id, data)
+
+    elif msg_type == "action_item_update":
+        item_id = data.get("id")
+        if item_id:
+            up_dict = {k: v for k, v in data.items() if k not in ["type", "id", "roomId"]}
+            updated = manager.update_action_item(room_id, item_id, up_dict)
+            if updated:
+                await manager.broadcast(room_id, data)
+
+    elif msg_type == "action_item_delete":
+        item_id = data.get("id")
+        if item_id and manager.delete_action_item(room_id, item_id):
+            await manager.broadcast(room_id, data)
+
+    # 7. In-meeting Chat Message Relay (Persisted in SQLite)
+    elif msg_type == "chat_message":
+        message = data.get("message")
+        msg_text = message.strip() if isinstance(message, str) else ""
+        if msg_text:
+            ts = data.get("timestamp") or int(time.time() * 1000)
+            msg_id = data.get("id") or f"chat_{ts}"
+            saved_chat = database.save_chat_message(
+                msg_id=msg_id,
+                meeting_id=room_id,
+                sender_id=user_id,
+                sender_name=user_name,
+                message=msg_text,
+                timestamp=ts
+            )
+            payload = {
+                "type": "chat_message",
+                "id": saved_chat["id"],
+                "roomId": room_id,
+                "senderId": user_id,
+                "senderName": user_name,
+                "message": msg_text,
+                "timestamp": ts
+            }
+            await manager.broadcast(room_id, payload)
+
+    # 8. Context-aware Copilot query
+    elif msg_type == "copilot_query":
+        query = data.get("query", "")
+        transcripts = manager.get_room_transcripts(room_id)
+        action_items = manager.get_room_action_items(room_id)
+        answer_text = await copilot.answer_copilot_query(
+            query=query,
+            room_id=room_id,
+            transcripts=transcripts,
+            action_items=action_items
+        )
+        await websocket.send_json({
+            "type": "copilot_answer",
+            "roomId": room_id,
+            "query": query,
+            "answer": answer_text,
+            "timestamp": int(time.time() * 1000)
+        })
+
+
 @app.websocket("/ws/room/{room_id}/{user_id}")
 async def websocket_endpoint(websocket: WebSocket, room_id: str, user_id: str):
     # Validate IDs
@@ -665,163 +833,23 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str, user_id: str):
             except Exception:
                 continue
 
-            msg_type = data.get("type")
+            if not isinstance(data, dict):
+                continue
 
-            # 1. Real-time 16kHz PCM audio chunk ingestion
-            if msg_type == "audio_chunk":
-                audio_b64 = data.get("audioData")
-                if audio_b64 and ai_pipeline:
-                    try:
-                        raw_pcm = base64.b64decode(audio_b64)
-                        result = ai_pipeline.process_pcm_chunk(raw_pcm, user_id)
-                        if result:
-                            sub_event = {
-                                "type": "subtitle_stream",
-                                "id": f"sub_{int(time.time() * 1000)}",
-                                "roomId": room_id,
-                                "senderId": user_id,
-                                "senderName": user_name,
-                                "sourceLanguage": result["sourceLanguage"],
-                                "originalText": result["text"],
-                                "isFinal": True,
-                                "timestamp": int(time.time() * 1000)
-                            }
-                            await manager.dispatch_subtitle_to_room(room_id, sub_event)
-                    except Exception as e:
-                        print(f"[!] PCM processing error: {e}")
-
-            # 2. Text Speech Utterance Dispatch
-            elif msg_type == "speech_utterance":
-                raw_speech = data.get("text", "").strip()
-                if raw_speech:
-                    source_l = data.get("sourceLanguage", language)
-                    sub_event = {
-                        "type": "subtitle_stream",
-                        "id": data.get("id") or f"sub_{int(time.time() * 1000)}",
-                        "roomId": room_id,
-                        "senderId": user_id,
-                        "senderName": user_name,
-                        "sourceLanguage": source_l,
-                        "originalText": raw_speech,
-                        "isFinal": True,
-                        "timestamp": data.get("timestamp") or int(time.time() * 1000)
-                    }
-                    await manager.dispatch_subtitle_to_room(room_id, sub_event)
-
-                    # Autonomous action item extraction
-                    extracted_action = copilot.extract_action_items_from_text(raw_speech, user_name, room_id)
-                    if extracted_action:
-                        manager.add_action_item(room_id, extracted_action)
-                        await manager.broadcast(room_id, extracted_action)
-
-            # 3. WebRTC Signaling Relays (Mesh Fallback / STUN-TURN)
-            elif msg_type in ["webrtc_offer", "webrtc_answer", "webrtc_ice_candidate"]:
-                target_id = data.get("targetUserId")
-                data["senderId"] = user_id
-                data["roomId"] = room_id
-                if target_id:
-                    await manager.send_to_user(room_id, target_id, data)
-
-            # 4. Peer State Updates (mute, camera, screen sharing, hand raise)
-            elif msg_type == "peer_state_update":
-                if room_id in manager.rooms and user_id in manager.rooms[room_id]:
-                    conn = manager.rooms[room_id][user_id]
-                    if "isMuted" in data:
-                        conn.is_muted = bool(data["isMuted"])
-                    if "isCameraOn" in data:
-                        conn.is_camera_on = bool(data["isCameraOn"])
-                    if "isScreenSharing" in data:
-                        conn.is_screen_sharing = bool(data["isScreenSharing"])
-                    if "isHandRaised" in data:
-                        conn.is_hand_raised = bool(data["isHandRaised"])
-                data["senderId"] = user_id
-                data["roomId"] = room_id
-                await manager.broadcast(room_id, data, exclude_user_id=user_id)
-
-            # 5. Language setting update
-            elif msg_type == "language_update":
-                if room_id in manager.rooms and user_id in manager.rooms[room_id]:
-                    conn = manager.rooms[room_id][user_id]
-                    if "preferredLanguage" in data:
-                        conn.language = data["preferredLanguage"]
-                    if "targetLanguage" in data:
-                        conn.target_language = data["targetLanguage"]
-                await manager.broadcast(room_id, {
-                    "type": "room_event",
-                    "event": "language_switched",
-                    "userId": user_id,
-                    "preferredLanguage": data.get("preferredLanguage", language),
-                    "targetLanguage": data.get("targetLanguage", target_language),
-                    "participants": manager.get_participants(room_id),
-                    "timestamp": int(time.time() * 1000)
-                })
-
-            # 6. Action Items Sync
-            elif msg_type == "action_item":
-                data["roomId"] = room_id
-                if "completed" not in data:
-                    data["completed"] = False
-                manager.add_action_item(room_id, data)
-                await manager.broadcast(room_id, data)
-
-            elif msg_type == "action_item_update":
-                item_id = data.get("id")
-                if item_id:
-                    up_dict = {k: v for k, v in data.items() if k not in ["type", "id", "roomId"]}
-                    updated = manager.update_action_item(room_id, item_id, up_dict)
-                    if updated:
-                        await manager.broadcast(room_id, data)
-
-            elif msg_type == "action_item_delete":
-                item_id = data.get("id")
-                if item_id and manager.delete_action_item(room_id, item_id):
-                    await manager.broadcast(room_id, data)
-
-            # 7. In-meeting Chat Message Relay (Persisted in SQLite)
-            elif msg_type == "chat_message":
-                msg_text = data.get("message", "").strip()
-                if msg_text:
-                    ts = data.get("timestamp") or int(time.time() * 1000)
-                    msg_id = data.get("id") or f"chat_{ts}"
-                    saved_chat = database.save_chat_message(
-                        msg_id=msg_id,
-                        meeting_id=room_id,
-                        sender_id=user_id,
-                        sender_name=user_name,
-                        message=msg_text,
-                        timestamp=ts
-                    )
-                    payload = {
-                        "type": "chat_message",
-                        "id": saved_chat["id"],
-                        "roomId": room_id,
-                        "senderId": user_id,
-                        "senderName": user_name,
-                        "message": msg_text,
-                        "timestamp": ts
-                    }
-                    await manager.broadcast(room_id, payload)
-
-            # 8. Context-aware Copilot query
-            elif msg_type == "copilot_query":
-                query = data.get("query", "")
-                transcripts = manager.get_room_transcripts(room_id)
-                action_items = manager.get_room_action_items(room_id)
-                answer_text = await copilot.answer_copilot_query(
-                    query=query,
-                    room_id=room_id,
-                    transcripts=transcripts,
-                    action_items=action_items
+            try:
+                await handle_room_message(
+                    websocket, room_id, user_id, user_name, language, target_language, data
                 )
-                await websocket.send_json({
-                    "type": "copilot_answer",
-                    "roomId": room_id,
-                    "query": query,
-                    "answer": answer_text,
-                    "timestamp": int(time.time() * 1000)
-                })
+            except WebSocketDisconnect:
+                raise
+            except Exception as e:
+                print(f"[!] Skipped malformed '{data.get('type')}' event from {user_id}: {e!r}")
 
     except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print(f"[!] Connection for {user_id} ended unexpectedly: {e!r}")
+    finally:
         manager.disconnect(room_id, user_id)
         await manager.broadcast(
             room_id,
@@ -833,8 +861,6 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str, user_id: str):
                 "timestamp": int(time.time() * 1000)
             }
         )
-    except Exception as e:
-        manager.disconnect(room_id, user_id)
 
 
 # ==============================================================================

@@ -3327,31 +3327,30 @@ function handleSendInMeetingChat() {
   const text = inMeetingChatInput?.value?.trim();
   if (!text) return;
 
+  if (!state.ws || !state.isConnected) {
+    showToast("Message not sent. Waiting for the meeting to reconnect…");
+    return;
+  }
+
+  // Same shape the gateway broadcasts and stores, so live and saved messages render alike.
   const msg = {
-    id: "msg_" + Math.random().toString(36).substring(2, 9),
-    meetingId: state.roomId,
+    type: "chat_message",
+    id: "msg_" + Date.now() + "_" + Math.random().toString(36).substring(2, 9),
+    roomId: state.roomId,
     senderId: state.userId,
     senderName: state.userName,
-    text: text,
+    message: text,
     timestamp: Date.now()
   };
 
+  state.ws.send(JSON.stringify(msg));
   state.chatMessages.push(msg);
   appendChatMessageToUI(msg);
   if (inMeetingChatInput) inMeetingChatInput.value = "";
-
-  if (state.ws && state.isConnected) {
-    state.ws.send(JSON.stringify({
-      type: "chat_message",
-      roomId: state.roomId,
-      message: msg
-    }));
-  }
 }
 
-function handleReceivedChatMessage(data) {
-  const msg = data.message || data;
-  if (!msg || !msg.text) return;
+function handleReceivedChatMessage(msg) {
+  if (!msg || !msg.message) return;
   if (msg.senderId === state.userId) return; // Already rendered optimistically
 
   state.chatMessages.push(msg);
@@ -3360,7 +3359,7 @@ function handleReceivedChatMessage(data) {
   // If user is currently looking at another tab, notify with toast
   const activeTab = document.querySelector(".copilot-tab.active")?.getAttribute("data-tab");
   if (activeTab !== "tab-chat") {
-    showToast(`New message from ${msg.senderName}: "${msg.text.slice(0, 30)}..."`);
+    showToast(`New message from ${msg.senderName}: "${msg.message.length > 30 ? msg.message.slice(0, 30) + "…" : msg.message}"`);
   }
 }
 
@@ -3388,7 +3387,7 @@ function appendChatMessageToUI(msg) {
       <span>${escapeHtml(msg.senderName || "Participant")}</span>
       <span style="font-size: 10px; color: var(--text-tertiary); margin-left: 4px;">${timeStr}</span>
     </div>
-    <div class="message-content">${escapeHtml(msg.text)}</div>
+    <div class="message-content">${escapeHtml(msg.message)}</div>
   `;
 
   inMeetingChatMessages.appendChild(bubble);
