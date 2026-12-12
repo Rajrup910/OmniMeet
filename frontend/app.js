@@ -1247,6 +1247,8 @@ function updateLocalTile() {
   if (localVideo) {
     localVideo.srcObject = track ? (state.isScreenSharing ? state.screenStream : state.cameraStream) : null;
     localVideo.classList.toggle("hidden", !track);
+    // Mirror only your own camera view. A shared screen must stay readable.
+    localVideo.classList.toggle("self-view-mirrored", !state.isScreenSharing);
   }
   if (avatarFallbackLocal) {
     avatarFallbackLocal.textContent = state.userInitials;

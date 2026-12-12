@@ -1041,6 +1041,11 @@ body {
   display: none !important;
 }
 
+/* People expect their own camera to behave like a mirror. Display only: others receive the real image. */
+.self-view-mirrored {
+  transform: scaleX(-1);
+}
+
 /* Overlay language tag */
 .lang-overlay-tag {
   position: absolute;
