@@ -1019,7 +1019,7 @@ function renderRemotePeers() {
       <div class="tile-media-wrapper">
         <video id="video-peer-${id}" autoplay playsinline class="remote-video-el hidden"></video>
         <div class="avatar-initials-fallback" id="avatar-fallback-${id}">
-          <span>${initials}</span>
+          <span>${escapeHtml(initials)}</span>
         </div>
         <div class="lang-overlay-tag">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 8l6 6"></path><path d="M4 14l6-6 2-3"></path><path d="M2 5h12"></path><path d="M7 2h1"></path><path d="M22 22l-5-10-5 10"></path><path d="M14 18h6"></path></svg>
@@ -1030,7 +1030,7 @@ function renderRemotePeers() {
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
         </div>
         <div class="tile-bottom-bar">
-          <span class="participant-name">${cleanName}</span>
+          <span class="participant-name">${escapeHtml(cleanName)}</span>
           <span class="mic-status-icon ${peer.isMuted ? 'muted' : 'unmuted'}">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="22"></line></svg>
           </span>
@@ -1570,12 +1570,13 @@ function renderConversationItem(data) {
   item.dataset.senderId = String(data.senderId || "");
   if (data.isDemo) item.dataset.isDemo = "true";
 
+  // Names and language codes come from other participants, so escape them like the dialogue text.
   item.innerHTML = `
-    <div class="item-avatar avatar-sm">${initials}</div>
+    <div class="item-avatar avatar-sm">${escapeHtml(initials)}</div>
     <div class="item-body">
       <div class="item-meta-header">
-        <span class="item-speaker-name">${cleanName}${data.isDemo ? ' <span style="font-size:10px; background:#ea580c; color:#fff; padding:1px 4px; border-radius:3px; font-weight:700;">DEMO</span>' : ''}</span>
-        <span class="item-lang-pair">${langPair}</span>
+        <span class="item-speaker-name">${escapeHtml(cleanName)}${data.isDemo ? ' <span style="font-size:10px; background:#ea580c; color:#fff; padding:1px 4px; border-radius:3px; font-weight:700;">DEMO</span>' : ''}</span>
+        <span class="item-lang-pair">${escapeHtml(langPair)}</span>
         <span class="item-timestamp">${timeStr}</span>
         <button class="tts-play-btn" title="Play speech audio" data-text="${escapeHtml(trans)}" ${trans ? "" : "disabled"}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
@@ -1742,7 +1743,7 @@ function renderActionItemsList() {
 
     card.innerHTML = `
       <label class="action-checkbox-custom">
-        <input type="checkbox" id="chk-${id}" ${item.completed ? "checked" : ""}>
+        <input type="checkbox" id="chk-${escapeHtml(id)}" ${item.completed ? "checked" : ""}>
         <span class="checkmark"></span>
       </label>
       <div class="action-content" style="flex: 1;">
@@ -1752,7 +1753,7 @@ function renderActionItemsList() {
         </p>
         <div class="action-footer-meta" style="display: flex; align-items: center; justify-content: space-between; margin-top: 4px;">
           <span class="assignee-badge">
-            <span class="assignee-avatar avatar-sm-micro">${initials}</span>
+            <span class="assignee-avatar avatar-sm-micro">${escapeHtml(initials)}</span>
             <span class="assignee-name">${escapeHtml(assignee)}</span>
           </span>
           <span class="due-date" style="font-size: 11px; color: var(--text-muted);">${escapeHtml(item.dueContext || "In-Meeting")}</span>
@@ -1948,8 +1949,8 @@ async function refreshMeetingSummary() {
         if (notesContent) {
           if (mom.totalUtterances > 0 || mom.actionItems.length > 0) {
             notesContent.innerHTML = `
-              <p><strong>Attendees:</strong> ${mom.participants.length ? mom.participants.join(", ") : "None recorded"}</p>
-              <p><strong>Languages:</strong> ${mom.languages.length ? mom.languages.join(", ") : "None"}</p>
+              <p><strong>Attendees:</strong> ${mom.participants.length ? escapeHtml(mom.participants.join(", ")) : "None recorded"}</p>
+              <p><strong>Languages:</strong> ${mom.languages.length ? escapeHtml(mom.languages.join(", ")) : "None"}</p>
               <p><strong>Summary:</strong> ${escapeHtml(mom.summary)}</p>
             `;
           }
@@ -3600,7 +3601,7 @@ function renderMeetingRecordsView(data) {
   } else {
     html += `<div style="max-height: 140px; overflow-y: auto; background: var(--bg-subtle); padding: 8px; border-radius: 6px;">`;
     transcripts.forEach((t) => {
-      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(t.sender_name)} (${(t.source_lang || "en").toUpperCase()}):</strong> ${escapeHtml(t.original_text)}`;
+      html += `<div style="margin-bottom: 4px;"><strong>${escapeHtml(t.sender_name)} (${escapeHtml((t.source_lang || "en").toUpperCase())}):</strong> ${escapeHtml(t.original_text)}`;
       if (t.translated_text && t.translated_text !== t.original_text) {
         html += `<br><span style="color: var(--text-secondary); font-style: italic;">└ Translation: ${escapeHtml(t.translated_text)}</span>`;
       }
