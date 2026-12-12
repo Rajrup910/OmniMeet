@@ -436,6 +436,56 @@ def test_malformed_events_do_not_end_the_connection(shared_client):
         assert ana.receive_json()["message"] == "still here"
 
 
+def test_unavailable_translation_is_not_presented_as_a_translation(monkeypatch, shared_client):
+    """Captions must carry the original text and say that no translation exists."""
+    monkeypatch.setattr(TranslationEngine, "_translate_with_argos", lambda *_args: None)
+    res = shared_client.post("/api/translate", json={
+        "text": "Hello everyone", "sourceLanguage": "en", "targetLanguage": "es",
+    })
+    assert res.json() == {"translatedText": "Hello everyone", "translated": False}
+
+    room = shared_client.post("/api/meetings", json={}).json()["id"]
+    with shared_client.websocket_connect(f"/ws/room/{room}/usr_ana?name=Ana&target_lang=es") as ana:
+        ana.send_json({"type": "speech_utterance", "text": "Hello everyone", "sourceLanguage": "en"})
+        caption = receive_until(ana, "subtitle_stream")
+        assert caption["translatedText"] == "Hello everyone"
+        assert caption["translationAvailable"] is False
+
+
+def test_english_translation_is_saved_with_the_transcript(monkeypatch, shared_client):
+    """Records and the copilot read the saved English text, so it must survive the meeting."""
+    monkeypatch.setattr(TranslationEngine, "_translate_with_argos", lambda _self, _text, _src, tgt: f"translated-{tgt}")
+    room = shared_client.post("/api/meetings", json={}).json()["id"]
+    with shared_client.websocket_connect(f"/ws/room/{room}/usr_ana?name=Ana&target_lang=fr") as ana:
+        ana.send_json({"type": "speech_utterance", "text": "Hola a todos", "sourceLanguage": "es"})
+        caption = receive_until(ana, "subtitle_stream")
+        assert (caption["translatedText"], caption["translationAvailable"]) == ("translated-fr", True)
+    saved = database.get_meeting_transcripts(room)[0]
+    assert (saved["originalText"], saved["translatedText"]) == ("Hola a todos", "translated-en")
+
+
+@pytest.mark.parametrize("text, is_task", [
+    ("Hola a todos, gracias", False),
+    ("We need tools for this", False),
+    ("I will send the report by tomorrow", True),
+    ("Please take care of the invoice", True),
+    ("I'll share the notes", True),
+    ("I will not forget to share the notes", True),
+    ("Can you take care of the invoice?", True),
+    ("I can't do it today, but I will do it by tomorrow", True),
+    ("What we need to do is update the docs", True),
+    ("We won't meet. I will send the notes", True),
+    ("I will not be there", False),
+    ("We don't need to meet", False),
+    ("Do we need to meet", False),
+    ("So when do we need to leave?", False),
+    ("Okay, we will see", False),
+])
+def test_only_real_commitments_become_action_items(text, is_task):
+    found = OmniCopilotEngine().extract_action_items_from_text(text, "Ana", "room")
+    assert bool(found) is is_task
+
+
 def test_meeting_records_export():
     from main import copilot
     old_client = copilot.client

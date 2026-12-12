@@ -665,7 +665,13 @@ function handleRoomState(data) {
     } else if (transcriptEmptyState) {
       transcriptEmptyState.style.display = "flex";
     }
-    state.transcripts.forEach((t) => renderConversationItem(t));
+    state.transcripts.forEach((t) => renderConversationItem({
+      ...t,
+      targetLanguage: state.targetLang,
+      // Saved transcripts keep only the original and its English translation.
+      translationAvailable: t.sourceLanguage === state.targetLang
+        || (t.targetLanguage === state.targetLang && t.translatedText !== t.originalText)
+    }));
   }
 
   // 5. Action items
@@ -1605,23 +1611,10 @@ function renderConversationItem(data) {
  // TTS: Speak only translated speech from other participants
 const isOwnTranscript = data.senderId === state.userId;
 
-const isActuallyTranslated =
-  data.sourceLanguage &&
-  data.targetLanguage &&
-  data.sourceLanguage.toLowerCase() !== data.targetLanguage.toLowerCase();
-
-  // Speak only translated speech from other participants
-console.log("AUTO AUDIO CHECK:", {
-  autoAudioOn: state.autoAudioOn,
-  senderId: data.senderId,
-  userId: state.userId,
-  isOwnTranscript,
-  isActuallyTranslated
-});
-
   if (
   state.autoAudioOn &&
   !isOwnTranscript && 
+  data.translationAvailable !== false &&
   trans.trim()
 ) {
   speakText(trans);

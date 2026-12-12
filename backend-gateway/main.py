@@ -274,25 +274,20 @@ class RoomManager:
         target_langs.add("en")
 
         translations = sub_event.get("translations", {})
-        if ai_pipeline:
+        if translation_engine:
             for tgt in target_langs:
                 if tgt not in translations:
-                    candidate = ai_pipeline.translate_text(orig_text, src_lang, tgt)
-                    if candidate and candidate.strip() != orig_text.strip():
-                        translations[tgt] = candidate
-        elif translation_engine:
-            for tgt in target_langs:
-                if tgt not in translations:
+                    # Translation is slow, so keep it off the event loop that serves every room.
                     result = await asyncio.to_thread(translation_engine.translate, orig_text, src_lang, tgt)
                     candidate = result.get("translated_text", "")
-                    if (
-                        candidate
-                        and not candidate.startswith("[Translated to ")
-                        and candidate.strip() != orig_text.strip()
-                    ):
+                    if candidate and candidate.strip() != orig_text.strip():
                         translations[tgt] = candidate
 
         sub_event["translations"] = translations
+
+        # Keep the English version with the saved transcript for records and the copilot.
+        sub_event["targetLanguage"] = "en"
+        sub_event["translatedText"] = translations.get("en", orig_text)
 
         # Record canonical entry once
         self.record_transcript(room_id, sub_event)
@@ -302,7 +297,8 @@ class RoomManager:
             personal_copy = dict(sub_event)
             user_tgt = conn.target_language or "en"
             personal_copy["targetLanguage"] = user_tgt
-            personal_copy["translatedText"] = translations.get(user_tgt, sub_event.get("translatedText", orig_text))
+            personal_copy["translatedText"] = translations.get(user_tgt, orig_text)
+            personal_copy["translationAvailable"] = user_tgt in translations or user_tgt == src_lang
             try:
                 await conn.websocket.send_json(personal_copy)
             except Exception:
@@ -337,11 +333,7 @@ async def translate_text_endpoint(request: TranslateRequest):
         translation_engine.translate, text, request.sourceLanguage, request.targetLanguage
     )
     translated = result.get("translated_text", text)
-    is_real_translation = (
-        bool(translated)
-        and not translated.startswith("[Translated to ")
-        and translated.strip() != text
-    )
+    is_real_translation = bool(translated) and translated.strip() != text
     return {"translatedText": translated if is_real_translation else text, "translated": is_real_translation}
 
 
