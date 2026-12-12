@@ -169,6 +169,11 @@ class RoomManager:
             exclude_user_id=user_id
         )
 
+    def is_current_connection(self, room_id: str, user_id: str, websocket: WebSocket) -> bool:
+        """False once the same user has reconnected, so a late close cannot remove the new connection."""
+        conn = self.rooms.get(room_id, {}).get(user_id)
+        return conn is None or conn.websocket is websocket
+
     def disconnect(self, room_id: str, user_id: str):
         if room_id in self.rooms and user_id in self.rooms[room_id]:
             del self.rooms[room_id][user_id]
@@ -198,16 +203,18 @@ class RoomManager:
         if room_id not in self.rooms:
             return
         dead_connections = []
-        for uid, conn in self.rooms[room_id].items():
+        # Copy first: people can join or leave while a send is being awaited.
+        for uid, conn in list(self.rooms[room_id].items()):
             if exclude_user_id and uid == exclude_user_id:
                 continue
             try:
                 await conn.websocket.send_json(message)
             except Exception:
-                dead_connections.append(uid)
+                dead_connections.append((uid, conn.websocket))
 
-        for uid in dead_connections:
-            self.disconnect(room_id, uid)
+        for uid, websocket in dead_connections:
+            if self.is_current_connection(room_id, uid, websocket):
+                self.disconnect(room_id, uid)
 
     async def send_to_user(self, room_id: str, target_user_id: str, message: dict):
         if room_id in self.rooms and target_user_id in self.rooms[room_id]:
@@ -293,7 +300,7 @@ class RoomManager:
         self.record_transcript(room_id, sub_event)
 
         # Send personalized translation to each participant
-        for uid, conn in list(self.rooms[room_id].items()):
+        for uid, conn in list(self.rooms.get(room_id, {}).items()):
             personal_copy = dict(sub_event)
             user_tgt = conn.target_language or "en"
             personal_copy["targetLanguage"] = user_tgt
@@ -812,9 +819,9 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str, user_id: str):
     language = websocket.query_params.get("lang", "en")
     target_language = websocket.query_params.get("target_lang", "en")
 
-    await manager.connect(room_id, user_id, user_name, language, target_language, websocket)
-
     try:
+        await manager.connect(room_id, user_id, user_name, language, target_language, websocket)
+
         while True:
             raw_text = await websocket.receive_text()
             if len(raw_text) > 2_000_000:
@@ -843,17 +850,18 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str, user_id: str):
     except Exception as e:
         print(f"[!] Connection for {user_id} ended unexpectedly: {e!r}")
     finally:
-        manager.disconnect(room_id, user_id)
-        await manager.broadcast(
-            room_id,
-            {
-                "type": "room_event",
-                "event": "user_left",
-                "userId": user_id,
-                "participants": manager.get_participants(room_id),
-                "timestamp": int(time.time() * 1000)
-            }
-        )
+        if manager.is_current_connection(room_id, user_id, websocket):
+            manager.disconnect(room_id, user_id)
+            await manager.broadcast(
+                room_id,
+                {
+                    "type": "room_event",
+                    "event": "user_left",
+                    "userId": user_id,
+                    "participants": manager.get_participants(room_id),
+                    "timestamp": int(time.time() * 1000)
+                }
+            )
 
 
 # ==============================================================================

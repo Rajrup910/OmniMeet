@@ -436,6 +436,18 @@ def test_malformed_events_do_not_end_the_connection(shared_client):
         assert ana.receive_json()["message"] == "still here"
 
 
+def test_late_close_of_an_old_socket_keeps_the_reconnected_user(shared_client):
+    """After a quick reconnect the old socket can close last. That must not remove the new one."""
+    room = shared_client.post("/api/meetings", json={}).json()["id"]
+    url = f"/ws/room/{room}/usr_ben?name=Ben"
+    old_socket = shared_client.websocket_connect(url).__enter__()
+    receive_until(old_socket, "room_state")
+    with shared_client.websocket_connect(url) as new_socket:
+        receive_until(new_socket, "room_state")
+        old_socket.__exit__(None, None, None)  # waits until the server has finished with it
+        assert "usr_ben" in main.manager.rooms.get(room, {})
+
+
 def test_unavailable_translation_is_not_presented_as_a_translation(monkeypatch, shared_client):
     """Captions must carry the original text and say that no translation exists."""
     monkeypatch.setattr(TranslationEngine, "_translate_with_argos", lambda *_args: None)
