@@ -391,6 +391,19 @@ function updateUserAvatar() {
 }
 
 // Stage Navigation Controller: "home" | "lobby" | "meeting" | "post-meeting"
+function openMeetingScreenFromNav(view) {
+  if (state.currentView === "meeting" && view === "meeting") return;
+  if (!state.meetingId) {
+    showToast("Create a meeting or enter a code first");
+    return;
+  }
+  if (view === "meeting") {
+    showToast("Choose Join now to enter the meeting");
+    view = "lobby";
+  }
+  switchMainView(view);
+}
+
 function switchMainView(view) {
   if (state.currentView === "meeting" && (view === "home" || view === "lobby")) {
     showToast("Leave the call before leaving the meeting screen");
@@ -428,7 +441,9 @@ function switchMainView(view) {
   } else if (view === "meeting") {
     meetingStage?.classList.remove("hidden");
     navMeetingBtn?.classList.add("active");
-    copilotSidebar?.classList.remove("collapsed");
+    // On narrow screens the sidebar floats over the call, so let people open it when they want it.
+    const sidebarCoversCall = window.matchMedia("(max-width: 860px)").matches;
+    copilotSidebar?.classList.toggle("collapsed", sidebarCoversCall);
     stopLobbyPreview();
   } else if (view === "post-meeting") {
     postMeetingStage?.classList.remove("hidden");
@@ -1085,6 +1100,21 @@ function renderRemotePeers() {
   });
 }
 
+function renderPeopleList() {
+  const people = [
+    { name: `${state.userName} (You)`, lang: state.sourceLang },
+    ...Object.values(state.peers)
+  ];
+  if (peopleCountLabel) peopleCountLabel.textContent = people.length;
+  if (!peopleList) return;
+  peopleList.innerHTML = people.map((person) => `
+    <div class="people-list-item">
+      <span class="people-list-name">${escapeHtml(person.name || "Guest")}</span>
+      <span class="people-list-lang">${getLanguageName(person.lang)}</span>
+    </div>
+  `).join("");
+}
+
 function updateParticipantCount() {
   const remoteCount = Object.keys(state.peers).length;
   const total = 1 + remoteCount;
@@ -1093,7 +1123,7 @@ function updateParticipantCount() {
   if (metaParticipantCount) {
     metaParticipantCount.textContent = total === 1 ? "1 participant" : `${total} participants`;
   }
-  
+  renderPeopleList();
 
   // Unique languages
   const langs = new Set([state.sourceLang, state.targetLang]);
@@ -2393,8 +2423,8 @@ autoAudioToggle?.addEventListener("change", () => {
   // Top Nav & Rail Navigation
   navHomeBtn?.addEventListener("click", () => switchMainView("home"));
   railBrandLogo?.addEventListener("click", () => switchMainView("home"));
-  navLobbyBtn?.addEventListener("click", () => switchMainView("lobby"));
-  navMeetingBtn?.addEventListener("click", () => switchMainView("meeting"));
+  navLobbyBtn?.addEventListener("click", () => openMeetingScreenFromNav("lobby"));
+  navMeetingBtn?.addEventListener("click", () => openMeetingScreenFromNav("meeting"));
 
   // Lobby Screen Listeners
   joinMeetingBtn?.addEventListener("click", () => handleJoinMeeting(false));
@@ -2850,7 +2880,7 @@ function updateMeetingLinkDisplays() {
   if (meetingShareLink) meetingShareLink.value = shareUrl;
   if (newMeetingLinkInput) newMeetingLinkInput.value = shareUrl;
   if (newMeetingCodeSpan) newMeetingCodeSpan.textContent = code;
-  if (headerRoomLabel) headerRoomLabel.textContent = code;
+  if (headerRoomLabel) headerRoomLabel.textContent = state.meetingId ? code : "OmniMeet Hub";
   if (dockMeetingCodeDisplay) dockMeetingCodeDisplay.textContent = code;
   const inviteHint = inviteModal?.querySelector(".modal-helper-text");
   if (inviteHint) {
@@ -3028,6 +3058,8 @@ async function handleJoinMeeting(startWithScreen = false) {
     state.sourceLang = lobbySpokenLang?.value || homeUserLangSelect?.value || state.sourceLang;
     state.targetLang = lobbyTranslateInto?.value || state.targetLang;
     updateUserAvatar();
+    updateParticipantCount();
+    if (localLangTag) localLangTag.textContent = getLanguageName(state.sourceLang);
     if (meetingTitle) meetingTitle.textContent = state.meetingCode || state.roomId;
     if (headerRoomLabel) headerRoomLabel.textContent = state.meetingCode || state.roomId;
     if (dockMeetingCodeDisplay) dockMeetingCodeDisplay.textContent = state.meetingCode || state.roomId;
