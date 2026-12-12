@@ -390,7 +390,7 @@ function updateUserAvatar() {
   if (localParticipantName) localParticipantName.textContent = `${state.userName} (You)`;
 }
 
-// Stage Navigation Controller: "home" | "lobby" | "meeting" | "post-meeting"
+// The rail icons only lead somewhere useful once a meeting has been created or entered.
 function openMeetingScreenFromNav(view) {
   if (state.currentView === "meeting" && view === "meeting") return;
   if (!state.meetingId) {
@@ -404,6 +404,7 @@ function openMeetingScreenFromNav(view) {
   switchMainView(view);
 }
 
+// Stage Navigation Controller: "home" | "lobby" | "meeting" | "post-meeting"
 function switchMainView(view) {
   if (state.currentView === "meeting" && (view === "home" || view === "lobby")) {
     showToast("Leave the call before leaving the meeting screen");
@@ -1382,28 +1383,22 @@ async function enumerateMediaDevices() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();
-    if (micSelect) {
-      micSelect.innerHTML = `<option value="default">Default System Microphone</option>`;
-      devices.filter((d) => d.kind === "audioinput").forEach((d, i) => {
+    [
+      [[micSelect, settingsMicSelect], "audioinput", "Microphone"],
+      [[cameraSelect, settingsCameraSelect], "videoinput", "Camera"]
+    ].forEach(([selects, kind, label]) => selects.forEach((select) => {
+      if (!select) return;
+      const chosen = select.value;
+      select.innerHTML = `<option value="default">Default System ${label}</option>`;
+      // Before permission is given, browsers list devices without an ID. Those cannot be selected.
+      devices.filter((d) => d.kind === kind && d.deviceId && d.deviceId !== "default").forEach((d, i) => {
         const opt = document.createElement("option");
         opt.value = d.deviceId;
-        opt.textContent = d.label || `Microphone ${i + 1}`;
-        micSelect.appendChild(opt);
+        opt.textContent = d.label || `${label} ${i + 1}`;
+        select.appendChild(opt);
       });
-    }
-    
-if (lobbyCameraSelect) {
-    lobbyCameraSelect.innerHTML = `<option value="default">Default System Camera</option>`;
-    devices.filter((d) => d.kind === "videoinput").forEach((d, i) => {
-        const opt = document.createElement("option");
-        opt.value = d.deviceId;
-        opt.textContent = d.label || `Camera ${i + 1}`;
-        lobbyCameraSelect.appendChild(opt);
-    });
-}
-
-      
-    
+      if ([...select.options].some((opt) => opt.value === chosen)) select.value = chosen;
+    }));
   } catch (e) {
     console.warn("Could not enumerate devices:", e);
   }
@@ -2385,9 +2380,7 @@ autoAudioToggle?.addEventListener("change", () => {
     switchCopilotTab("tab-chat");
   });
 
-  openMoreBtn?.addEventListener("click", () => {
-    settingsModal?.classList.remove("hidden");
-  });
+  openMoreBtn?.addEventListener("click", openSettings);
 
   leaveCallBtn?.addEventListener("click", handleLeaveCall);
 
@@ -2443,7 +2436,6 @@ autoAudioToggle?.addEventListener("change", () => {
   lobbyToggleMicBtn?.addEventListener("click", toggleLobbyMic);
   lobbyToggleCamBtn?.addEventListener("click", toggleLobbyCamera);
   lobbyTestSoundBtn?.addEventListener("click", playTestChime);
-  lobbySettingsBtn?.addEventListener("click", () => settingsModal?.classList.remove("hidden"));
 
   lobbyMicSelect?.addEventListener("change", (e) => {
     switchMicrophoneDevice(e.target.value);
@@ -2632,16 +2624,12 @@ autoAudioToggle?.addEventListener("change", () => {
     inviteModal?.classList.add("hidden");
   });
 
-  openSettingsBtn?.addEventListener("click", () => settingsModal?.classList.remove("hidden"));
-  audioSettingsBtn?.addEventListener("click", () => settingsModal?.classList.remove("hidden"));
-  lobbySettingsBtn?.addEventListener("click", () => settingsModal?.classList.remove("hidden"));
+  openSettingsBtn?.addEventListener("click", openSettings);
+  audioSettingsBtn?.addEventListener("click", openSettings);
+  lobbySettingsBtn?.addEventListener("click", openSettings);
   clearDemoBtn?.addEventListener("click", clearDemoData);
   closeSettingsModal?.addEventListener("click", () => settingsModal?.classList.add("hidden"));
-  saveSettingsBtn?.addEventListener("click", () => {
-    if (ttsVoiceSelect) state.ttsVoice = ttsVoiceSelect.value;
-    settingsModal?.classList.add("hidden");
-    showToast("Settings updated");
-  });
+  saveSettingsBtn?.addEventListener("click", applySettings);
 
   helpBtn?.addEventListener("click", () => helpModal?.classList.remove("hidden"));
   closeHelpModal?.addEventListener("click", () => helpModal?.classList.add("hidden"));
@@ -3001,11 +2989,40 @@ function toggleLobbyMic() {
   showToast(state.isMuted ? "Microphone muted" : "Microphone active");
 }
 
+async function openSettings() {
+  // Device names and IDs only become available after permission is given, so refresh the lists.
+  await enumerateMediaDevices();
+  if (settingsMicSelect && micSelect) settingsMicSelect.value = micSelect.value;
+  if (settingsCameraSelect && cameraSelect) settingsCameraSelect.value = cameraSelect.value;
+  settingsModal?.classList.remove("hidden");
+}
+
+async function applySettings() {
+  settingsModal?.classList.add("hidden");
+  const micChanged = Boolean(micSelect && settingsMicSelect) && micSelect.value !== settingsMicSelect.value;
+  const cameraChanged = Boolean(cameraSelect && settingsCameraSelect) && cameraSelect.value !== settingsCameraSelect.value;
+  if (micChanged) micSelect.value = settingsMicSelect.value;
+  if (cameraChanged) cameraSelect.value = settingsCameraSelect.value;
+
+  // A device that is switched off stays off; the new choice is used when it is next turned on.
+  if (micChanged && !state.isMuted) await switchMicrophoneDevice(micSelect.value);
+  if (cameraChanged && state.isCameraOn) await switchCameraDevice(cameraSelect.value);
+  if (!micChanged && !cameraChanged) showToast("Settings updated");
+}
+
 async function switchMicrophoneDevice(deviceId) {
-  if (!deviceId || deviceId === "default") return;
+  if (!deviceId) return;
+  if (state.currentView === "meeting") {
+    stopAudioCapture();
+    await startAudioCapture();
+    if (state.isMuted) return;
+    await syncLiveKitLocalTrack("audio", state.mediaStream?.getAudioTracks()[0] || null);
+    showToast("Microphone switched");
+    return;
+  }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { deviceId: { exact: deviceId } }
+      audio: deviceId === "default" ? true : { deviceId: { exact: deviceId } }
     });
     if (state.mediaStream) {
       state.mediaStream.getAudioTracks().forEach((t) => t.stop());
@@ -3019,10 +3036,10 @@ async function switchMicrophoneDevice(deviceId) {
 }
 
 async function switchCameraDevice(deviceId) {
-  if (!deviceId || deviceId === "default") return;
+  if (!deviceId) return;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { deviceId: { exact: deviceId } }
+      video: deviceId === "default" ? true : { deviceId: { exact: deviceId } }
     });
     if (state.cameraStream) {
       state.cameraStream.getVideoTracks().forEach((t) => t.stop());
