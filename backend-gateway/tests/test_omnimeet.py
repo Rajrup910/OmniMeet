@@ -486,6 +486,18 @@ def test_only_real_commitments_become_action_items(text, is_task):
     assert bool(found) is is_task
 
 
+def test_database_path_is_configurable():
+    """Docker and Render keep data only if SQLITE_DB_PATH is honoured."""
+    assert str(database.DB_PATH) == os.environ["SQLITE_DB_PATH"]
+
+
+def test_summary_of_a_room_without_records_is_empty():
+    res = client.post("/api/rooms/never-created-room/generate-summary")
+    assert res.status_code == 200
+    assert res.json()["totalUtterances"] == 0
+    assert database.get_meeting("never-created-room") is None
+
+
 def test_meeting_records_export():
     from main import copilot
     old_client = copilot.client

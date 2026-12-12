@@ -546,14 +546,15 @@ async def generate_summary(room_id: str):
     transcripts = manager.get_room_transcripts(room_id)
     action_items = manager.get_room_action_items(room_id)
     mom = copilot.generate_minutes_of_meeting(room_id, transcripts, action_items)
-    # Persist generated minutes
-    database.save_meeting_minutes(
-        meeting_id=room_id,
-        summary=mom["summary"],
-        key_decisions=mom["keyDecisions"],
-        attendees=mom["participants"],
-        utterances_count=mom.get("totalUtterances", len(transcripts))
-    )
+    # Persist generated minutes. A room opened directly by ID has no meeting row until something is said.
+    if database.get_meeting(room_id):
+        database.save_meeting_minutes(
+            meeting_id=room_id,
+            summary=mom["summary"],
+            key_decisions=mom["keyDecisions"],
+            attendees=mom["participants"],
+            utterances_count=mom.get("totalUtterances", len(transcripts))
+        )
     return mom
 
 

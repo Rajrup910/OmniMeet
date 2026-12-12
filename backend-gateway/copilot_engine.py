@@ -69,7 +69,7 @@ class OmniCopilotEngine:
     def __init__(self):
         self.api_key = os.environ.get("GEMINI_API_KEY")
         self.client = None
-        if GEMINI_AVAILABLE and self.api_key:
+        if GEMINI_AVAILABLE and self.api_key and self.api_key != "your_gemini_api_key_here":
             try:
                 self.client = genai.Client(api_key=self.api_key)
                 print("[OK] OmniCopilot: Gemini API client initialized successfully.")
